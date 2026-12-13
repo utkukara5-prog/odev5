@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAK4451 Ödev 5 · Varlık–Yokluk (15 gözlü kap)</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--tx:#1d2330;--mut:#667085;--ok:#1a9a4b;--no:#d92d20;--ac:#2f5fd0;--bd:#dde1e8}
+@media (prefers-color-scheme:dark){:root{--bg:#14171d;--card:#1d222b;--tx:#e8ebf0;--mut:#98a2b3;--bd:#323a47}}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,Arial,sans-serif;background:var(--bg);color:var(--tx);padding:16px}
+.wrap{max-width:1000px;margin:auto;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 10px}
+.mut{color:var(--mut);font-size:13px}
+canvas{max-width:100%;border-radius:8px;border:1px solid var(--bd);display:block}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px 18px}
+label{font-size:13px;display:block}
+input[type=range]{width:100%}
+input[type=text],input[type=password]{width:100%;padding:8px;border:1px solid var(--bd);border-radius:8px;background:var(--bg);color:var(--tx)}
+button{padding:9px 14px;border:0;border-radius:8px;background:var(--ac);color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+.badge{display:inline-block;padding:6px 18px;border-radius:8px;color:#fff;font-size:22px;font-weight:700}
+.grid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:10px}
+.t{border:2px solid var(--bd);border-radius:8px;padding:6px;font-size:12px;text-align:center;line-height:1.5}
+.t.v{border-color:var(--ok)}.t.y{border-color:var(--no)}
+.v b{color:var(--ok)}.y b{color:var(--no)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>Varlık–Yokluk Denetimi · 15 gözlü kap (3 satır × 5 sütun)</h1>
+    <div class="mut">MAK4451 Ödev 5 · Senaryo C. Fotoğrafı yükle, ızgarayı kabın göz bölümüne oturt, eşikleri ayarla. Kapağın olduğu kısmı ızgaranın dışında bırak.</div>
+  </div>
+
+  <div class="card">
+    <h2>1. Fotoğraf ve ızgara</h2>
+    <input type="file" id="file" accept="image/*">
+    <p class="mut">Izgara (kırmızı çerçeve) yalnızca 15 gözü kapsamalı. Kenarlıkları kaydırarak hizala.</p>
+    <canvas id="cv" width="900" height="600"></canvas>
+    <div class="row" id="gridCtl" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
+    <h2>2. Yerel analiz (gri tonlama → kenar eşiği → göz bazlı karar)</h2>
+    <div class="row" id="thrCtl"></div>
+    <p class="mut">Karar kuralı: bir gözde kenar piksel oranı, kenar oranı eşiğinden büyükse veya ortalama parlaklık, parlaklık eşiğinden küçükse (0 = kapalı) göz VAR sayılır; aksi halde YOK.</p>
+  </div>
+
+  <div class="card">
+    <h2>3. Gemini ile ikinci görüş</h2>
+    <div class="row">
+      <label>API anahtarı (sayfaya yalnızca çalışma anında girilir, kaydedilmez)
+        <input type="password" id="key" placeholder="AIza..." autocomplete="off"></label>
+      <label>Model
+        <input type="text" id="model" value="gemini-2.5-flash"></label>
+    </div>
+    <p><button id="gem" disabled>Gemini'ye sor</button> <span class="mut" id="gstat"></span></p>
+  </div>
+
+  <div class="card">
+    <h2>4. Sonuç</h2>
+    <div id="sum" class="mut">Fotoğraf yükleyin.</div>
+    <div class="grid" id="tiles"></div>
+  </div>
+</div>
+
+<script>
+const R = 3, C = 5, N = R * C;
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const P = { l: 2, t: 2, r: 98, b: 98, edge: 40, ratio: 6, bright: 0 };
+let img = null, W = 0, H = 0, gray = null, mag = null, local = null, gem = null, stats = null;
+
+// ---- kontroller
+function slider(el, key, label, min, max, step) {
+  const d = document.createElement('label');
+  d.innerHTML = `${label}: <b id="v_${key}">${P[key]}</b><input type="range" min="${min}" max="${max}" step="${step}" value="${P[key]}">`;
+  d.querySelector('input').oninput = e => { P[key] = +e.target.value; d.querySelector('b').textContent = P[key]; run(); };
+  document.getElementById(el).appendChild(d);
+}
+slider('gridCtl', 'l', 'Sol (%)', 0, 50, 0.5);
+slider('gridCtl', 'r', 'Sağ (%)', 50, 100, 0.5);
+slider('gridCtl', 't', 'Üst (%)', 0, 50, 0.5);
+slider('gridCtl', 'b', 'Alt (%)', 50, 100, 0.5);
+slider('thrCtl', 'edge', 'Kenar eşiği (gradyan büyüklüğü)', 5, 150, 1);
+slider('thrCtl', 'ratio', 'Kenar oranı eşiği (%)', 0.5, 40, 0.5);
+slider('thrCtl', 'bright', 'Parlaklık eşiği (0–255, 0 = kapalı)', 0, 255, 1);
+
+// ---- görüntü yükleme
+document.getElementById('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const im = new Image();
+  im.onload = () => { img = im; prep(); document.getElementById('gem').disabled = false; gem = null; run(); };
+  im.src = URL.createObjectURL(f);
+};
+
+function prep() {
+  const s = Math.min(1, 1000 / Math.max(img.width, img.height));
+  W = Math.round(img.width * s); H = Math.round(img.height * s);
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'); x.drawImage(img, 0, 0, W, H);
+  const d = x.getImageData(0, 0, W, H).data;
+  gray = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) gray[i] = 0.299 * d[4 * i] + 0.587 * d[4 * i + 1] + 0.114 * d[4 * i + 2];
+  mag = new Float32Array(W * H);
+  for (let y = 1; y < H - 1; y++) for (let x2 = 1; x2 < W - 1; x2++) {
+    const i = y * W + x2;
+    const gx = -gray[i - W - 1] - 2 * gray[i - 1] - gray[i + W - 1] + gray[i - W + 1] + 2 * gray[i + 1] + gray[i + W + 1];
+    const gy = -gray[i - W - 1] - 2 * gray[i - W] - gray[i - W + 1] + gray[i + W - 1] + 2 * gray[i + W] + gray[i + W + 1];
+    mag[i] = Math.hypot(gx, gy) / 4;
+  }
+  cv.width = W; cv.height = H; cv.dataset.ready = 1;
+  cv._img = img;
+}
+
+// ---- yerel analiz
+function analyze() {
+  const x0 = P.l / 100 * W, x1 = P.r / 100 * W, y0 = P.t / 100 * H, y1 = P.b / 100 * H;
+  const cw = (x1 - x0) / C, ch = (y1 - y0) / R;
+  local = []; stats = [];
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    const ax = Math.round(x0 + (c + 0.2) * cw), bx = Math.round(x0 + (c + 0.8) * cw);
+    const ay = Math.round(y0 + (r + 0.2) * ch), by = Math.round(y0 + (r + 0.8) * ch);
+    let n = 0, sum = 0, e = 0;
+    for (let y = ay; y < by; y++) for (let x = ax; x < bx; x++) {
+      const i = y * W + x; sum += gray[i]; if (mag[i] > P.edge) e++; n++;
+    }
+    const mean = sum / n, er = 100 * e / n;
+    stats.push({ mean, er });
+    local.push(er > P.ratio || (P.bright > 0 && mean < P.bright) ? 'VAR' : 'YOK');
+  }
+}
+
+function run() {
+  if (!img) return;
+  analyze(); draw(); render();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(img, 0, 0, W, H);
+  const x0 = P.l / 100 * W, x1 = P.r / 100 * W, y0 = P.t / 100 * H, y1 = P.b / 100 * H;
+  const cw = (x1 - x0) / C, ch = (y1 - y0) / R;
+  ctx.lineWidth = 3; ctx.font = 'bold ' + Math.max(14, W / 45) + 'px sans-serif';
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    const k = r * C + c, v = local[k] === 'VAR';
+    ctx.strokeStyle = v ? '#1a9a4b' : '#d92d20';
+    ctx.strokeRect(x0 + c * cw + 3, y0 + r * ch + 3, cw - 6, ch - 6);
+    ctx.fillStyle = v ? '#1a9a4b' : '#d92d20';
+    ctx.fillText((k + 1) + ' ' + local[k], x0 + c * cw + 10, y0 + r * ch + 24);
+  }
+}
+
+// ---- sonuç paneli
+function render() {
+  const miss = [], tiles = document.getElementById('tiles');
+  local.forEach((v, k) => { if (v === 'YOK') miss.push(`${Math.floor(k / C) + 1}. satır ${k % C + 1}. sütun`); });
+  const ok = miss.length === 0;
+  let h = `<span class="badge" style="background:var(${ok ? '--ok' : '--no'})">${ok ? 'OK' : 'NOK'}</span> `;
+  h += `<p>Dolu (VAR): <b>${N - miss.length}</b> / ${N} · Boş (YOK): <b>${miss.length}</b></p>`;
+  h += `<p>Eksik listesi: ${ok ? 'yok' : miss.join(', ')}</p>`;
+  if (gem) {
+    const agree = local.filter((v, k) => v === gem[k]).length;
+    h += `<p>Gemini ile uyum: <b>${agree}</b> / ${N} (%${(100 * agree / N).toFixed(0)}) — bu uyum oranı güven göstergesi olarak kullanılır.</p>`;
+  } else h += `<p class="mut">Gemini ikinci görüşü henüz alınmadı.</p>`;
+  document.getElementById('sum').innerHTML = h;
+  tiles.innerHTML = local.map((v, k) => {
+    const s = stats[k], g = gem ? gem[k] : '—', diff = gem && gem[k] !== v ? ' ⚠' : '';
+    return `<div class="t ${v === 'VAR' ? 'v' : 'y'}">Göz ${k + 1}<br>Yerel: <b>${v}</b><br>Gemini: <b>${g}</b>${diff}<br><span class="mut">P=${s.mean.toFixed(0)} · K=%${s.er.toFixed(1)}</span></div>`;
+  }).join('');
+}
+
+// ---- Gemini
+document.getElementById('gem').onclick = async () => {
+  const key = document.getElementById('key').value.trim(), model = document.getElementById('model').value.trim();
+  const st = document.getElementById('gstat');
+  if (!key) { st.textContent = 'Önce API anahtarını girin.'; return; }
+  const x0 = P.l / 100 * W, y0 = P.t / 100 * H, gw = (P.r - P.l) / 100 * W, gh = (P.b - P.t) / 100 * H;
+  const k = img.width / W, c = document.createElement('canvas');
+  const s = Math.min(1, 1024 / Math.max(gw * k, gh * k));
+  c.width = Math.round(gw * k * s); c.height = Math.round(gh * k * s);
+  c.getContext('2d').drawImage(img, x0 * k, y0 * k, gw * k, gh * k, 0, 0, c.width, c.height);
+  const b64 = c.toDataURL('image/jpeg', 0.9).split(',')[1];
+  const prompt = `Bu fotoğraf, ${R} satır ve ${C} sütundan oluşan ${N} gözlü şeffaf bir kabın üstten görünüşüdür. Her gözde bir parça (nesne) olup olmadığını belirle. Gözleri sol üstten başlayarak satır satır (soldan sağa, yukarıdan aşağıya) sırala. Nesne varsa "VAR", göz boşsa "YOK" yaz. Yalnızca şu JSON biçiminde yanıt ver: {"cells":["VAR","YOK", ... tam ${N} eleman]}`;
+  st.textContent = 'İstek gönderiliyor…'; document.getElementById('gem').disabled = true;
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'image/jpeg', data: b64 } }] }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0 }
+      })
+    });
+    const j = await res.json();
+    if (!res.ok) throw new Error(j.error ? j.error.message : res.status);
+    const txt = j.candidates[0].content.parts.map(p => p.text || '').join('');
+    const arr = JSON.parse(txt.replace(/```json|```/g, '').trim()).cells;
+    if (!Array.isArray(arr) || arr.length !== N) throw new Error('Beklenen ' + N + ' elemanlı liste gelmedi.');
+    gem = arr.map(v => String(v).toUpperCase().startsWith('V') ? 'VAR' : 'YOK');
+    st.textContent = 'Gemini yanıtı alındı.'; render();
+  } catch (e) { st.textContent = 'Hata: ' + e.message; }
+  document.getElementById('gem').disabled = false;
+};
+</script>
+</body>
+</html>
